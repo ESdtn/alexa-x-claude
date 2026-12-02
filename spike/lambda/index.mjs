@@ -14,6 +14,8 @@ const THINKING = process.env.CLAUDE_THINKING ?? "disabled"; // "disabled" | "ada
 const EFFORT = process.env.CLAUDE_EFFORT ?? "low";
 const SKILL_ID = process.env.SKILL_ID;
 const KEY_PARAM = process.env.ANTHROPIC_API_KEY_PARAM ?? "/alexa-claude/anthropic-api-key";
+// En dessous de ce temps restant, une seconde tentative n'a aucune chance d'aboutir (p95 mesuré ≈ 2,2 s).
+const RETRY_MIN_MS = 1500;
 
 const SYSTEM = `Tu es Claude, et tu réponds à voix haute via une enceinte Alexa, en français.
 Ta réponse sera lue par une synthèse vocale : l'utilisateur ne voit rien.
@@ -27,9 +29,38 @@ let client;
 async function getClient() {
   if (client) return client;
   const ssm = new SSMClient({});
-  const { Parameter } = await ssm.send(new GetParameterCommand({ Name: KEY_PARAM, WithDecryption: true }));
-  client = new Anthropic({ apiKey: Parameter.Value, timeout: TIMEOUT_MS, maxRetries: 0 });
+  // ANTHROPIC_API_KEY ne sert qu'aux tests locaux ; dans la Lambda, la clé vient de SSM.
+  const apiKey =
+    process.env.ANTHROPIC_API_KEY ??
+    (await ssm.send(new GetParameterCommand({ Name: KEY_PARAM, WithDecryption: true }))).Parameter.Value;
+  client = new Anthropic({ apiKey, timeout: TIMEOUT_MS, maxRetries: 0 });
   return client;
+}
+
+// Erreurs passagères : coupure réseau (ECONNRESET, ETIMEDOUT, socket hang up…) ou erreur serveur (5xx, 529).
+// Le délai coupé par le SDK n'en fait pas partie : le budget de temps est déjà consommé.
+function isRetryable(err) {
+  if (err instanceof Anthropic.APIConnectionTimeoutError) return false;
+  if (err instanceof Anthropic.APIConnectionError) return true;
+  return err instanceof Anthropic.APIError && err.status >= 500;
+}
+
+// Une seule nouvelle tentative, immédiate, et seulement si elle tient dans ce qui reste de CLAUDE_TIMEOUT_MS.
+async function createWithRetry(c, params) {
+  const t0 = Date.now();
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await c.messages.create(params, { timeout: TIMEOUT_MS - (Date.now() - t0) });
+      return { res, attempts: attempt };
+    } catch (err) {
+      const remainingMs = TIMEOUT_MS - (Date.now() - t0);
+      if (attempt > 1 || !isRetryable(err) || remainingMs < RETRY_MIN_MS) {
+        err.attempts = attempt;
+        throw err;
+      }
+      log({ event: "retry", attempt, elapsedMs: Date.now() - t0, remainingMs, ...errorDetails(err) });
+    }
+  }
 }
 
 async function askClaude(question, thinking = THINKING) {
@@ -43,24 +74,53 @@ async function askClaude(question, thinking = THINKING) {
   };
   if (thinking === "disabled") params.thinking = { type: "disabled" };
   const t0 = Date.now();
-  const res = await c.messages.create(params);
+  const { res, attempts } = await createWithRetry(c, params);
   const text = res.content
     .filter((b) => b.type === "text")
     .map((b) => b.text)
     .join(" ")
     .trim();
-  return { text, claudeMs: Date.now() - t0, stopReason: res.stop_reason, usage: res.usage };
+  return { text, claudeMs: Date.now() - t0, attempts, stopReason: res.stop_reason, usage: res.usage };
 }
 
 function classifyError(err) {
   if (err instanceof Anthropic.APIConnectionTimeoutError) return "timeout";
+  if (err instanceof Anthropic.APIConnectionError) return "network";
   if (err instanceof Anthropic.RateLimitError) return "rate_limit";
   if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) return "auth";
   if (err instanceof Anthropic.APIError && err.status === 529) return "overloaded";
   if (err instanceof Anthropic.APIError && err.status === 402) return "credit";
+  if (err instanceof Anthropic.APIError && err.status >= 500) return "server";
   if (err instanceof Anthropic.APIError) return `api_${err.status}`;
   return "unknown";
 }
+
+// Tout ce qu'il faut pour diagnostiquer, sans la clé API (elle n'apparaît ni dans le message ni dans la cause).
+function errorDetails(err) {
+  const cause = err?.cause;
+  return {
+    errorType: classifyError(err),
+    errorName: err?.constructor?.name ?? err?.name,
+    code: cause?.code ?? cause?.cause?.code ?? err?.code,
+    httpStatus: err?.status,
+    apiErrorType: err?.error?.error?.type,
+    anthropicRequestId: err?.requestID,
+    message: String(err?.message ?? err),
+    cause: cause ? String(cause.message ?? cause) : undefined,
+  };
+}
+
+// Message parlé et relance par type d'erreur ; sans relance, la session se ferme.
+const ERROR_SPEECH = {
+  timeout: ["Claude met trop de temps à répondre. Essaie une question plus courte.", "Tu peux reformuler ?"],
+  network: ["Claude ne répond pas pour le moment. Réessaie dans un instant.", "Tu veux réessayer ?"],
+  server: ["Claude ne répond pas pour le moment. Réessaie dans un instant.", "Tu veux réessayer ?"],
+  overloaded: ["Claude est très demandé en ce moment. Réessaie dans un instant.", "Tu veux réessayer ?"],
+  rate_limit: ["Claude est très demandé en ce moment. Réessaie dans un instant.", "Tu veux réessayer ?"],
+  auth: ["Je n'arrive pas à me connecter à Claude : la clé d'accès est refusée. Il faut vérifier la configuration.", null],
+  credit: ["Je n'arrive pas à me connecter à Claude : le crédit du compte est épuisé.", null],
+};
+const GENERIC_ERROR_SPEECH = ["Oups, quelque chose s'est mal passé. Réessaie plus tard.", null];
 
 const escapeSsml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const toSpeech = (s) =>
@@ -88,7 +148,7 @@ const log = (fields) => console.log(JSON.stringify({ coldStart, mode: MODE, ...f
 
 async function handleQuestion(intent, requestId) {
   // Alexa sépare les élisions (« l' imprimerie », « c' est ») : on recolle l'apostrophe au mot suivant.
-  const query = intent.slots?.query?.value?.replace(/(\p{L})\s*['’]\s+/gu, "$1'").trim();
+  const query = (intent.slots?.query?.value ?? intent.slots?.libre?.value)?.replace(/(\p{L})\s*['’]\s+/gu, "$1'").trim();
   if (!query) {
     log({ event: "empty_query", requestId, intent: intent.name });
     return speak("Je n'ai pas compris la question. Tu peux répéter ?", { reprompt: "Tu peux répéter ?" });
@@ -106,15 +166,13 @@ async function handleQuestion(intent, requestId) {
 
   try {
     const r = await askClaude(question);
-    log({ event: "ask", requestId, intent: intent.name, question, claudeMs: r.claudeMs, stopReason: r.stopReason, usage: r.usage });
+    log({ event: "ask", requestId, intent: intent.name, question, claudeMs: r.claudeMs, attempts: r.attempts, stopReason: r.stopReason, usage: r.usage });
     return speak(toSpeech(r.text), { reprompt: "Autre chose ?" });
   } catch (err) {
-    const errorType = classifyError(err);
-    log({ event: "error", requestId, intent: intent.name, question, errorType, message: String(err?.message ?? err) });
-    if (errorType === "timeout") {
-      return speak("Claude met trop de temps à répondre. Essaie une question plus courte.", { reprompt: "Tu peux reformuler ?" });
-    }
-    return speak(`Erreur ${errorType.replace(/_/g, " ")}.`, { end: true });
+    const details = errorDetails(err);
+    log({ event: "error", requestId, intent: intent.name, question, attempts: err?.attempts ?? 1, ...details });
+    const [text, reprompt] = ERROR_SPEECH[details.errorType] ?? GENERIC_ERROR_SPEECH;
+    return reprompt ? speak(text, { reprompt }) : speak(text, { end: true });
   }
 }
 
