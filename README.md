@@ -14,5 +14,6 @@ V1 : une skill Alexa personnalisée en français (mode développement) relaie la
 | [UX vocale](docs/04-UX-VOICE-BRIEF.md) | Ton, messages fixes, consigne système, règles de synthèse vocale |
 | [Backend Schema](docs/05-BACKEND-SCHEMA.md) | Attributs de session, modèle d'interaction, configuration, logs |
 | [Implementation Plan](docs/06-IMPLEMENTATION-PLAN.md) | Phases, critères de fin, backlog, décisions |
+| [Étude — Réponse différée](docs/07-ETUDE-REPONSE-DIFFEREE.md) | Claude réfléchit en arrière-plan et répond plus tard sur l'enceinte : options, architecture, risques |
 
 Point de départ : [Étude de faisabilité — Alexa × Claude](https://claude.ai/artifact/KKUo6mLi8EoVxueMWcC9tD).
